@@ -12,124 +12,63 @@ end
 StaticArrays.similar_type(::Type{<:ABCD}, ::Type{T}, s::Size{(2, 2)}) where {T} = ABCD{T}
 
 transfer(d) = ABCD(1, 0, d, 1)
-refract(n1, n2, R) = ABCD(1, -((n2 - n1) / (n2 * R)), 0, n1 / n2)
+refract(n1, n2, c) = ABCD(1, -c* (n2 - n1) / n2, 0, n1 / n2)
 
 struct Surface{T}
-    R::T
-    aperture::T
-end
-
-struct Gap{T}
-    d::T
+    curvature::T
+    # oo: From Zemax DIAM.
+    semi_diameter::T
+    thickness::T
     n::T
 end
 
-function fold(
-    surfaces::Vector{Surface{T}},
-    gaps::Vector{Gap{T}},
-    n_medium::T
-) where {T}
-    n_prev = n_medium
+function fold(rows, n_in)
     M = one(ABCD{T})
-    for i in 1:length(surfaces)-1
-        s = surfaces[i]
-        g = gaps[i]
-        n_after = g.n
-        M = refract(n_prev, n_after, s.R) * M
-        M = transfer(g.d) * M
-        n_prev = g.n
+    n_prev = n_in
+    for i in 1:length(rows)-1
+        r = rows[i]
+        M = transfer(r.thickness) * refract(n_prev, r.n, r.curvature) * M
+        n_prev = r.n
     end
-    s = surfaces[end]
-    g = gaps[end]
-    refract(g.n, n_medium, s.R) * M
-end
-
-struct Element{T}
-    surfaces::Vector{Surface{T}}
-    gaps::Vector{Gap{T}}
-    M::ABCD{T}
-    n_medium::T
-    # TODO(oo): Maybe add an ID here to know if it's, e.g., ThinLens
-
-    function Element(
-        surfaces::Vector{Surface{T}},
-        gaps::Vector{Gap{T}},
-        n_medium::T
-    ) where {T}
-        @assert length(surfaces) >= 2 "The element must have at least two surfaces"
-        @assert length(gaps) + 1 == length(surfaces) "The element must have one more surface than it has gaps"
-        M = fold(surfaces, gaps, n_medium)
-        new{T}(surfaces, gaps, M, n_medium)
-    end
-end
-
-function combine(e1::Element{T}, e2::Element{T}, d) where {T}
-    @assert e1.n_medium == e2.n_medium "Both elements must share the same medium"
-    nsurfs1 = length(e1.surfaces)
-    nsurfs2 = length(e2.surfaces)
-    surfaces = Vector{Surface{T}}(undef, nsurfs1 + nsurfs2)
-    for i in 1:nsurfs1
-        surfaces[i] = e1.surfaces[i]
-    end
-    for i in 1:nsurfs2
-        surfaces[i+nsurfs1] = e2.surfaces[i]
-    end
-    ngaps1 = length(e1.gaps)
-    ngaps2 = length(e2.gaps)
-    gaps = Vector{Gap{T}}(undef, ngaps1 + 1 + ngaps2)
-    for i in 1:ngaps1
-        gaps[i] = e1.gaps[i]
-    end
-    n_medium = e1.n_medium
-    g = Gap{T}(d, n_medium)
-    gaps[ngaps1+1] = g
-    for i in 1:ngaps2
-        gaps[i+ngaps1+1] = e2.gaps[i]
-    end
-    Element(
-        surfaces,
-        gaps,
-        n_medium
-    )
+    r = rows[end]
+    refract(n_prev, r.n, r.curvature) * M
 end
 
 function ThinLens(n_medium, n, R, aperture)
-    T = promote_type(
-        typeof(n_medium),
-        typeof(n),
-        typeof(R),
-        typeof(aperture)
-    )
-    Element(
-        [Surface{T}(R, aperture), Surface{T}(-R, aperture)],
-        [Gap{T}(0, n)],
-        T(n_medium)
-    )
+    n_medium, n, R, aperture = promote(n_medium, n, R, aperture)
+    T = typeof(n)
+    [
+        Surface(T(1)/R, aperture/T(2), T(0), n),
+        Surface(-T(1)/R, aperture/T(2), T(0), n_medium)
+     ]
 end
 
 function Lens(n_medium, n, d, R1, R2, aperture)
-    T = promote_type(
-        typeof(n_medium),
-        typeof(n),
-        typeof(d),
-        typeof(R1),
-        typeof(R2),
-        typeof(aperture)
+    n_medium, n, d, R1, R2, aperture = promote(
+        n_medium, n, d, R1, R2, aperture
     )
-    Element(
-        [Surface{T}(R1, aperture), Surface{T}(R2, aperture)],
-        [Gap{T}(d, n)],
-        T(n_medium)
-    )
+    T = typeof(n)
+    [
+        Surface(T(1)/R1, aperture/T(2), d, n),
+        Surface(T(1)/R2, aperture/T(2), T(0), n_medium)
+    ]
 end
 
-# TODO(oo): clamp to -1, 1 to avoid DomainError
-theta(s::Surface) = asin((s.aperture / 2) / s.R)
+# oo: This is a special case of the aspherical sagitta
+# https://en.wikipedia.org/wiki/Sagitta_(optics), where the lens
+# is spherical (conic constant K = 0, no polynomial).
+# See, e.g.,
+# https://optika.readthedocs.io/en/stable/_autosummary/optika.sags.SphericalSag.html
+# Start from the equation giving points along the circle (R, 0),
+# mul by c, after you get the descriminant vertex mul by the
+# conjugate.
+# oo: sample over s in [-semi_d, semi_d] to render.
+sag(c, s) = c*s^2 / (1 + sqrt(1 - (c*s)^2))
 
-efl(el::Element) = -el.n_medium / el.M.C
-bfd(el::Element) = -el.n_medium * el.M.A / el.M.C
-ffd(el::Element) = -el.n_medium * el.M.D / el.M.C
+efl(M::ABCD, n_in) = -n_in / M.C
+bfd(M::ABCD, n_in) = -n_in * M.A / M.C
+ffd(M::ABCD, n_in) = -n_in * M.D / M.C
 
-fpp(el::Element) = el.n_medium * (el.M.D - 1) / el.M.C
-bpp(el::Element) = el.n_medium * (1 - el.M.A) / el.M.C
+fpp(M::ABCD, n_in) = n_in * (M.D - 1) / M.C
+bpp(M::ABCD, n_in) = n_in * (1 - M.A) / M.C
 
